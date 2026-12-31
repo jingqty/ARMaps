@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AR Map</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+
+  <style>
+    body { margin: 0; overflow: hidden; background: #000; }
+    #overlay { position: fixed; inset: 0; touch-action: none; }
+    #start { position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); z-index: 2; padding: 12px 24px; font-size: 18px; }
+    #map { position: fixed; left: -2000px; width: 512px; height: 512px; }
+    #ui { position: fixed; right: 8px; bottom: 8px; z-index: 1; font: 12px sans-serif; background: #fff; color: #000; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="overlay">
+    <div id="ui"><b id="mode">Mobile AR</b> | <span id="status">© MapTiler © OpenStreetMap</span></div>
+  </div>
+  <button id="start">START AR</button>
+
+  <script>
+    const KEY = 'Z9cCORXtsR7nmhvZkykZ';
+    const TABLE_WIDTH = 0.6; // map width on the real table, in meters
+    const MAP_SIZE = 1; // relative to marker
+    const BASE = 0.04; // thickness of the model
+    const RELIEF = 1.5; // height exaggeration
+    const MAP_PIXELS = 512;
+
+    // MapLibre map
+    const map = new maplibregl.Map({
+      container: 'map',
+      center: [11.39085, 47.27574],
+      zoom: 11,
+      minZoom: 7,
+      maxZoom: 17,
+      style: {
+        version: 8,
+        sources: {
+          satellite: {
+            type: 'raster',
+            tileSize: 512,
+            tiles: [`https://api.maptiler.com/maps/satellite/{z}/{x}/{y}.jpg?key=${KEY}`]
+          },
+          vector: { type: 'vector', url: `https://api.maptiler.com/tiles/v3/tiles.json?key=${KEY}` }
+        },
+        layers: [{ id: 'satellite', type: 'raster', source: 'satellite', paint: { 'raster-fade-duration': 0, 'raster-saturation': 0.25, 'raster-contrast': 0.15, 'raster-brightness-min': 0.08 } },
+          { id: 'footprints', type: 'fill', source: 'vector', 'source-layer': 'building', minzoom: 14, paint: { 'fill-opacity': 0 } }]
+      },
+      pixelRatio: 1,
+      preserveDrawingBuffer: true,
+      attributionControl: false
+    });
+
+    map.on('error', event => {
+      document.querySelector('#status').textContent =
+        'Map error: ' + event.error.message.replaceAll(KEY, '***');
+    });
+
+    // Three.js scene and tabletop
+    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    renderer.setPixelRatio(devicePixelRatio);
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local');
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+    const tabletop = new THREE.Group();
+
+    const light = new THREE.DirectionalLight(0xfff2dd, 0.9);
+    light.position.set(-1, 0.8, -1);
+    tabletop.add(light, light.target);
+    scene.add(tabletop, new THREE.AmbientLight(0xdde8ff, 0.55));
+
+    const texture = new THREE.CanvasTexture(map.getCanvas());
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, 96, 96),
+      new THREE.MeshLambertMaterial({ map: texture })
+    );
+    texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    ground.rotation.x = -Math.PI / 2;
+    tabletop.add(ground);
+
+    // Walls from the terrain's edge down to the marker
+    const N = 97; // vertices per side
+    const edge = [];
+    for (let i = 0, side = N - 1; i < side; i++) {
+      edge[i] = i;
+      edge[side + i] = i * N + side;
+      edge[2 * side + i] = N * N - 1 - i;
+      edge[3 * side + i] = (side - i) * N;
+    }
+
+    const wallGeometry = new THREE.BufferGeometry();
+    wallGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(edge.length * 6), 3));
+    const [wallTop, wallBottom] = [new THREE.Color(0x4a443d), new THREE.Color(0x151311)];
+    wallGeometry.setAttribute('color', new THREE.Float32BufferAttribute(
+      edge.flatMap(() => [...wallTop.toArray(), ...wallBottom.toArray()]), 3));
+    wallGeometry.setIndex(edge.flatMap((_, i) => {
+      const a = i * 2, b = (i + 1) % edge.length * 2;
+      return [a, a + 1, b, b, a + 1, b + 1];
+    }));
+    ground.add(new THREE.Mesh(wallGeometry, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })));
+
+    // Load and sample MapTiler Terrain RGB elevation tiles
+    const elevationTiles = {};
+    let loadedTiles = 0;
+    let baseHeight = 0;
+    let lastShape = '';
+
+    function getElevation(lngLat) {
+      const zoom = Math.max(0, Math.min(12, Math.floor(map.getZoom()) - 1));
+      const mercator = maplibregl.MercatorCoordinate.fromLngLat(lngLat);
+      const x = mercator.x * 2 ** zoom;
+      const y = mercator.y * 2 ** zoom;
+      const tileKey = `${zoom}/${Math.floor(x)}/${Math.floor(y)}`;
+
+      if (!(tileKey in elevationTiles)) {
+        elevationTiles[tileKey] = null;
+        const image = new Image();
+        image.crossOrigin = 'anonymous';
+        image.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = image.width;
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0);
+          elevationTiles[tileKey] = context.getImageData(0, 0, image.width, image.width);
+          loadedTiles++;
+          map.triggerRepaint();
+        };
+        image.onerror = () => { // don't wait forever on a failed tile
+          elevationTiles[tileKey] = false;
+          loadedTiles++;
+          map.triggerRepaint();
+        };
+        image.src = `https://api.maptiler.com/tiles/terrain-rgb-v2/${tileKey}?key=${KEY}`;
+      }
+
+      const tile = elevationTiles[tileKey];
+      if (!tile) return tile === false ? 0 : null; // null = still loading
+
+      //Smooth out the terrain renders
+      const size = tile.width, d = tile.data, { lerp } = THREE.MathUtils;
+      const at = (i, j) => { const p = (Math.min(j, size - 1) * size + Math.min(i, size - 1)) * 4; return -10000 + (d[p] * 65536 + d[p + 1] * 256 + d[p + 2]) * 0.1; };
+      const px = (x % 1) * size, py = (y % 1) * size, i = Math.floor(px), j = Math.floor(py);
+      return Math.max(0, lerp(lerp(at(i, j), at(i + 1, j), px - i), lerp(at(i, j + 1), at(i + 1, j + 1), px - i), py - j));
+    }
+
+    function metersToUnits() {
+      const latitude = map.getCenter().lat * Math.PI / 180;
+      const metersPerPixel = 40075016.7 * Math.cos(latitude) / (512 * 2 ** map.getZoom());
+      return MAP_SIZE / MAP_PIXELS / metersPerPixel;
+    }
+
+    function updateTerrain() {
+      const shapeKey = `${map.getCenter()}|${map.getZoom()}|${map.getBearing()}|${loadedTiles}`;
+      if (shapeKey === lastShape) return;
+      lastShape = shapeKey;
+
+      const positions = ground.geometry.attributes.position;
+      const heights = [];
+
+      for (let i = 0; i < positions.count; i++) {
+        const x = (positions.getX(i) / MAP_SIZE + 0.5) * MAP_PIXELS;
+        const y = (0.5 - positions.getY(i) / MAP_SIZE) * MAP_PIXELS;
+        heights.push(getElevation(map.unproject([x, y])));
+      }
+
+      if (heights.includes(null)) return; // keep the old shape until all tiles arrive
+
+      baseHeight = Math.min(...heights);
+      const scale = metersToUnits();
+
+      heights.forEach((height, i) => positions.setZ(i, BASE + (height - baseHeight) * scale * RELIEF));
+      positions.needsUpdate = true;
+      ground.geometry.computeVertexNormals();
+
+      const walls = wallGeometry.attributes.position;
+      edge.forEach((v, i) => {
+        walls.setXYZ(i * 2, positions.getX(v), positions.getY(v), positions.getZ(v));
+        walls.setXYZ(i * 2 + 1, positions.getX(v), positions.getY(v), 0);
+      });
+      walls.needsUpdate = true;
+      wallGeometry.computeBoundingSphere();
+    }
+
+    // 3D buildings: one merged mesh, clipped to the model's sides
+    const sidePlanes = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+      .map(([x, z]) => new THREE.Plane(new THREE.Vector3(x, 0, z), MAP_SIZE / 2));
+    const clippingPlanes = sidePlanes.map(plane => plane.clone());
+    renderer.localClippingEnabled = true;
+
+    const buildings = new THREE.Mesh(
+      new THREE.BufferGeometry(),
+      new THREE.MeshLambertMaterial({ color: 0xe8e2d6, clippingPlanes })
+    );
+    tabletop.add(buildings);
+    let built = null; // map state the buildings were made at
+
+    const toTable = pixel => new THREE.Vector2(pixel.x, pixel.y)
+      .divideScalar(MAP_PIXELS).subScalar(0.5).multiplyScalar(MAP_SIZE);
+
+    // Follow pan, zoom and rotation until the next rebuild
+    function placeBuildings() {
+      buildings.visible = !!built && map.getZoom() >= 14;
+      if (!buildings.visible) return;
+      const a = toTable(map.project(built.a));
+      const step = toTable(map.project(built.b)).sub(a);
+      const k = step.length() / (MAP_SIZE / 2);
+      buildings.scale.setScalar(k);
+      buildings.rotation.y = -Math.atan2(step.y, step.x);
+      buildings.position.set(a.x, BASE * (1 - k) + (built.base - baseHeight) * built.unit * k * RELIEF, a.y);
+    }
+
+    function buildBuildings() {
+      if (map.getZoom() < 14) return;
+      const unit = metersToUnits();
+      const vertices = [];
+
+      for (const feature of map.querySourceFeatures('vector', { sourceLayer: 'building' })) {
+        const { type, coordinates } = feature.geometry;
+        for (const [ring] of type === 'Polygon' ? [coordinates] : coordinates) {
+          const points = ring.map(c => toTable(map.project(c)));
+          if (points.some(p => Math.abs(p.x) > MAP_SIZE || Math.abs(p.y) > MAP_SIZE)) continue;
+
+          const shape = new THREE.Shape(points.map(p => new THREE.Vector2(p.x, -p.y)));
+          const depth = (feature.properties.render_height || 5) * unit * RELIEF;
+          const block = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false });
+          block.rotateX(-Math.PI / 2);
+          block.translate(0, BASE + ((getElevation(ring[0]) ?? baseHeight) - baseHeight) * unit * RELIEF, 0);
+          for (const value of block.attributes.position.array) vertices.push(value);
+          block.dispose();
+        }
+      }
+
+      buildings.geometry.dispose();
+      buildings.geometry = new THREE.BufferGeometry();
+      buildings.geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+      buildings.geometry.computeVertexNormals();
+      built = {
+        a: map.unproject([MAP_PIXELS / 2, MAP_PIXELS / 2]),
+        b: map.unproject([MAP_PIXELS, MAP_PIXELS / 2]),
+        base: baseHeight,
+        unit
+      };
+      placeBuildings();
+    }
+
+    map.on('render', () => {
+      updateTerrain();
+      placeBuildings();
+      texture.needsUpdate = true;
+    });
+    map.on('idle', buildBuildings);
+
+    // WebXR: find a real surface, tap to place the map on it
+    tabletop.matrixAutoUpdate = false;
+    tabletop.visible = false;
+    const overlay = document.querySelector('#overlay');
+    const startButton = document.querySelector('#start');
+
+    const reticle = new THREE.Mesh(
+      new THREE.RingGeometry(0.07, 0.09, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial()
+    );
+    reticle.matrixAutoUpdate = false;
+    reticle.visible = false;
+    scene.add(reticle);
+
+    let hitSource = null, placeRequested = false, xrAnchor = null;
+    const position = new THREE.Vector3(), yaw = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const tableScale = new THREE.Vector3().setScalar(TABLE_WIDTH);
+
+    startButton.onclick = async () => {
+      try {
+        const session = await navigator.xr.requestSession('immersive-ar', {
+          requiredFeatures: ['hit-test', 'dom-overlay'],
+          optionalFeatures: ['anchors'],
+          domOverlay: { root: overlay }
+        });
+        await renderer.xr.setSession(session);
+        const viewer = await session.requestReferenceSpace('viewer');
+        hitSource = await session.requestHitTestSource({ space: viewer });
+        startButton.hidden = true;
+        session.addEventListener('end', () => {
+          hitSource = xrAnchor = null;
+          tabletop.visible = reticle.visible = false;
+          startButton.hidden = false;
+        });
+      } catch (error) {
+        alert('AR failed: ' + error.message);
+      }
+    };
+
+    // Convert a screen position into a pixel position on the tabletop map.
+    function pickMapPoint(event) {
+      const view = renderer.xr.isPresenting ? renderer.xr.getCamera().cameras[0] : camera;
+      if (!tabletop.visible || !view) return null;
+
+      const origin = new THREE.Vector3().setFromMatrixPosition(view.matrixWorld);
+      const direction = new THREE.Vector3(event.clientX / innerWidth * 2 - 1, 1 - event.clientY / innerHeight * 2, 0.5)
+        .applyMatrix4(view.projectionMatrix.clone().invert())
+        .applyMatrix4(view.matrixWorld)
+        .sub(origin).normalize();
+      const point = new THREE.Ray(origin, direction)
+        .applyMatrix4(tabletop.matrix.clone().invert())
+        .intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -BASE), new THREE.Vector3());
+
+      if (!point || Math.abs(point.x) > MAP_SIZE / 2 || Math.abs(point.z) > MAP_SIZE / 2) {
+        return null;
+      }
+
+      return [
+        (point.x / MAP_SIZE + 0.5) * MAP_PIXELS,
+        (point.z / MAP_SIZE + 0.5) * MAP_PIXELS
+      ];
+    }
+
+    function zoomAt(event, amount) {
+      const point = pickMapPoint(event);
+      if (!point) return;
+
+      map.easeTo({
+        zoom: map.getZoom() + amount,
+        around: map.unproject(point),
+        duration: 0
+      });
+    }
+
+    // Drag to pan, pinch/twist or right-drag to zoom/rotate, wheel/double-click to zoom
+    let dragPoint = null;
+    let lastX = 0;
+    const pointers = new Map();
+
+    overlay.onpointerdown = event => {
+      overlay.setPointerCapture(event.pointerId);
+      if (!tabletop.visible) placeRequested = true;
+      pointers.set(event.pointerId, event);
+      dragPoint = pointers.size === 1 ? pickMapPoint(event) : null;
+      lastX = event.clientX;
+    };
+
+    overlay.onpointerup = overlay.onpointercancel = event => pointers.delete(event.pointerId);
+
+    const pinch = () => {
+      const [a, b] = pointers.values();
+      return {
+        clientX: (a.clientX + b.clientX) / 2,
+        clientY: (a.clientY + b.clientY) / 2,
+        distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+        angle: Math.atan2(b.clientY - a.clientY, b.clientX - a.clientX)
+      };
+    };
+
+    overlay.onpointermove = event => {
+      if (pointers.size === 2) {
+        const before = pinch();
+        pointers.set(event.pointerId, event);
+        const after = pinch();
+        zoomAt(after, Math.log2(after.distance / before.distance));
+        const turn = after.angle - before.angle;
+        map.setBearing(map.getBearing() - Math.atan2(Math.sin(turn), Math.cos(turn)) * 180 / Math.PI);
+        return;
+      }
+
+      if (event.buttons === 2) {
+        map.setBearing(map.getBearing() + (event.clientX - lastX) * 0.5);
+      }
+      lastX = event.clientX;
+
+      const point = event.buttons === 1 && dragPoint && pickMapPoint(event);
+      if (!point) return;
+
+      map.panBy([dragPoint[0] - point[0], dragPoint[1] - point[1]], { animate: false });
+      dragPoint = point;
+    };
+
+    overlay.onwheel = event => {
+      event.preventDefault();
+      zoomAt(event, -event.deltaY / 300);
+    };
+
+    overlay.ondblclick = event => zoomAt(event, 1);
+    overlay.oncontextmenu = event => event.preventDefault();
+
+    function place(hit) {
+      position.setFromMatrixPosition(reticle.matrix);
+      // turn the map so its bottom edge faces you
+      const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+      yaw.setFromAxisAngle(up, Math.atan2(eye.x - position.x, eye.z - position.z));
+      tabletop.visible = true;
+      reticle.visible = false;
+      // an anchor lets ARCore keep correcting the position
+      hit.createAnchor?.().then(created => xrAnchor = created).catch(() => {});
+    }
+
+    // Desktop preview: with a mouse, show the map on a virtual table instead of AR
+    if (matchMedia('(pointer: fine)').matches) {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      camera.position.set(0, 0.55, 0.65);
+      camera.lookAt(0, 0, 0);
+      camera.updateMatrixWorld();
+      tabletop.matrix.compose(position, yaw, tableScale);
+      tabletop.visible = true;
+      startButton.hidden = true;
+      document.body.style.background = '#667';
+      document.querySelector('#mode').textContent = 'Desktop preview';
+    }
+
+    let lastRedraw = 0;
+
+    renderer.setAnimationLoop((time, frame) => {
+      if (frame && hitSource) {
+        const space = renderer.xr.getReferenceSpace();
+
+        if (!tabletop.visible) {
+          const [hit] = frame.getHitTestResults(hitSource);
+          reticle.visible = !!hit;
+          if (hit) {
+            reticle.matrix.fromArray(hit.getPose(space).transform.matrix);
+            if (placeRequested) place(hit);
+          }
+          placeRequested = false;
+        } else if (xrAnchor) {
+          const pose = frame.getPose(xrAnchor.anchorSpace, space);
+          if (pose) position.copy(pose.transform.position);
+        }
+        tabletop.matrix.compose(position, yaw, tableScale);
+
+        // the browser pauses the map's own drawing during AR, so drive it from here
+        if (time - lastRedraw > 100) {
+          map.redraw();
+          lastRedraw = time;
+        }
+      }
+      clippingPlanes.forEach((plane, i) => plane.copy(sidePlanes[i]).applyMatrix4(tabletop.matrix));
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
