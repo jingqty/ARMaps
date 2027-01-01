@@ -27,7 +27,7 @@
   <script>
     const KEY = 'Z9cCORXtsR7nmhvZkykZ';
     const params = new URLSearchParams(location.search);
-    const TABLE_WIDTH = +params.get('table') || 0.2; // map width on the real table, in meters
+    const TABLE_WIDTH = +params.get('table') || 0.15; // map width on the real table, in meters
     const MARKER_WIDTH = +params.get('marker') || 0.21; // printed width of marker-clean.png, in meters (measure it!)
     const MAP_SIZE = 1; // relative to marker
     const BASE = 0.04; // thickness of the model
