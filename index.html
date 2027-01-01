@@ -26,9 +26,7 @@
 
   <script>
     const KEY = 'Z9cCORXtsR7nmhvZkykZ';
-    const params = new URLSearchParams(location.search);
-    const TABLE_WIDTH = +params.get('table') || 0.2; // map width on the real table, in meters
-    const MARKER_WIDTH = +params.get('marker') || 0.21; // printed width of marker-clean.png, in meters (measure it!)
+    const TABLE_WIDTH = 0.6; // map width on the real table, in meters
     const MAP_SIZE = 1; // relative to marker
     const BASE = 0.04; // thickness of the model
     const RELIEF = 1.5; // height exaggeration
@@ -262,30 +260,39 @@
     });
     map.on('idle', buildBuildings);
 
-    // WebXR: everyone tracks the same printed marker, an anchor holds the map there
+    // WebXR: find a real surface, tap to place the map on it
     tabletop.matrixAutoUpdate = false;
     tabletop.visible = false;
     const overlay = document.querySelector('#overlay');
     const startButton = document.querySelector('#start');
-    const marker = fetch('marker-clean.png').then(r => r.blob()).then(createImageBitmap);
 
-    let xrAnchor = null, lastAnchor = 0, firstSeen = 0;
+    const reticle = new THREE.Mesh(
+      new THREE.RingGeometry(0.07, 0.09, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial()
+    );
+    reticle.matrixAutoUpdate = false;
+    reticle.visible = false;
+    scene.add(reticle);
+
+    let hitSource = null, placeRequested = false, xrAnchor = null;
     const position = new THREE.Vector3(), yaw = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
     const tableScale = new THREE.Vector3().setScalar(TABLE_WIDTH);
 
     startButton.onclick = async () => {
       try {
         const session = await navigator.xr.requestSession('immersive-ar', {
-          requiredFeatures: ['dom-overlay', 'anchors', 'image-tracking'],
-          trackedImages: [{ image: await marker, widthInMeters: MARKER_WIDTH }],
+          requiredFeatures: ['hit-test', 'dom-overlay'],
+          optionalFeatures: ['anchors'],
           domOverlay: { root: overlay }
         });
         await renderer.xr.setSession(session);
+        const viewer = await session.requestReferenceSpace('viewer');
+        hitSource = await session.requestHitTestSource({ space: viewer });
         startButton.hidden = true;
         session.addEventListener('end', () => {
-          xrAnchor = null;
-          lastAnchor = firstSeen = 0;
-          tabletop.visible = false;
+          hitSource = xrAnchor = null;
+          tabletop.visible = reticle.visible = false;
           startButton.hidden = false;
         });
       } catch (error) {
@@ -335,6 +342,7 @@
 
     overlay.onpointerdown = event => {
       overlay.setPointerCapture(event.pointerId);
+      if (!tabletop.visible) placeRequested = true;
       pointers.set(event.pointerId, event);
       dragPoint = pointers.size === 1 ? pickMapPoint(event) : null;
       lastX = event.clientX;
@@ -383,6 +391,17 @@
     overlay.ondblclick = event => zoomAt(event, 1);
     overlay.oncontextmenu = event => event.preventDefault();
 
+    function place(hit) {
+      position.setFromMatrixPosition(reticle.matrix);
+      // turn the map so its bottom edge faces you
+      const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+      yaw.setFromAxisAngle(up, Math.atan2(eye.x - position.x, eye.z - position.z));
+      tabletop.visible = true;
+      reticle.visible = false;
+      // an anchor lets ARCore keep correcting the position
+      hit.createAnchor?.().then(created => xrAnchor = created).catch(() => {});
+    }
+
     // Desktop preview: with a mouse, show the map on a virtual table instead of AR
     if (matchMedia('(pointer: fine)').matches) {
       camera.aspect = innerWidth / innerHeight;
@@ -400,33 +419,22 @@
     let lastRedraw = 0;
 
     renderer.setAnimationLoop((time, frame) => {
-      if (frame) {
+      if (frame && hitSource) {
         const space = renderer.xr.getReferenceSpace();
 
-        // use the marker for 2 seconds, then ignore it and stay on the anchor
-        const found = (!firstSeen || time - firstSeen < 2000) &&
-          frame.getImageTrackingResults().find(r => r.trackingState === 'tracked');
-        if (found) firstSeen ||= time;
-        if (found && time - lastAnchor > 1000) { // remember the spot for when the marker is out of view
-          lastAnchor = time;
-          frame.createAnchor(new XRRigidTransform(), found.imageSpace).then(created => {
-            xrAnchor?.delete();
-            xrAnchor = created;
-          }).catch(() => {});
+        if (!tabletop.visible) {
+          const [hit] = frame.getHitTestResults(hitSource);
+          reticle.visible = !!hit;
+          if (hit) {
+            reticle.matrix.fromArray(hit.getPose(space).transform.matrix);
+            if (placeRequested) place(hit);
+          }
+          placeRequested = false;
+        } else if (xrAnchor) {
+          const pose = frame.getPose(xrAnchor.anchorSpace, space);
+          if (pose) position.copy(pose.transform.position);
         }
-
-        // follow the marker while locking on, then the anchor, easing to hide jitter and jumps
-        const source = found?.imageSpace ?? xrAnchor?.anchorSpace;
-        const pose = source && frame.getPose(source, space);
-        if (pose) {
-          const { y, w } = pose.transform.orientation; // keep the model level
-          const turn = new THREE.Quaternion(0, y, 0, w).normalize();
-          const ease = tabletop.visible ? 0.05 : 1; // jump straight there the first time
-          position.lerp(pose.transform.position, ease);
-          yaw.slerp(turn, ease);
-          tabletop.matrix.compose(position, yaw, tableScale);
-          tabletop.visible = true;
-        }
+        tabletop.matrix.compose(position, yaw, tableScale);
 
         // the browser pauses the map's own drawing during AR, so drive it from here
         if (time - lastRedraw > 100) {
