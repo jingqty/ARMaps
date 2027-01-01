@@ -26,8 +26,9 @@
 
   <script>
     const KEY = 'Z9cCORXtsR7nmhvZkykZ';
-    const TABLE_WIDTH = 0.6; // map width on the real table, in meters
-    const MARKER_WIDTH = 0.2; // printed width of marker-clean.png, in meters (measure it!)
+    const params = new URLSearchParams(location.search);
+    const TABLE_WIDTH = +params.get('table') || 0.6; // map width on the real table, in meters
+    const MARKER_WIDTH = +params.get('marker') || 0.2; // printed width of marker-clean.png, in meters (measure it!)
     const MAP_SIZE = 1; // relative to marker
     const BASE = 0.04; // thickness of the model
     const RELIEF = 1.5; // height exaggeration
@@ -402,20 +403,25 @@
       if (frame) {
         const space = renderer.xr.getReferenceSpace();
 
-        // re-anchor once a second while the marker is in view
-        const [image] = frame.getImageTrackingResults();
-        if (image?.trackingState === 'tracked' && time - lastAnchor > 1000) {
-          lastAnchor = time;
-          frame.createAnchor(new XRRigidTransform(), image.imageSpace).then(created => {
-            xrAnchor?.delete();
-            xrAnchor = created;
-          }).catch(() => {});
+        // anchor to the marker, and re-anchor only if it is clearly off (ignores jitter)
+        const found = frame.getImageTrackingResults().find(r => r.trackingState === 'tracked');
+        if (found && time - lastAnchor > 1000) {
+          const seen = frame.getPose(found.imageSpace, space)?.transform;
+          const turn = seen && new THREE.Quaternion(0, seen.orientation.y, 0, seen.orientation.w).normalize();
+          if (seen && (!xrAnchor || position.distanceTo(seen.position) > 0.03 || yaw.angleTo(turn) > 0.15)) {
+            lastAnchor = time;
+            frame.createAnchor(new XRRigidTransform(), found.imageSpace).then(created => {
+              xrAnchor?.delete();
+              xrAnchor = created;
+            }).catch(() => {});
+          }
         }
 
         const pose = xrAnchor && frame.getPose(xrAnchor.anchorSpace, space);
         if (pose) {
+          const { y, w } = pose.transform.orientation; // keep the model level
           position.copy(pose.transform.position);
-          yaw.copy(pose.transform.orientation);
+          yaw.set(0, y, 0, w).normalize();
           tabletop.matrix.compose(position, yaw, tableScale);
           tabletop.visible = true;
         }
