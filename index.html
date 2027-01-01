@@ -27,7 +27,7 @@
   <script>
     const KEY = 'Z9cCORXtsR7nmhvZkykZ';
     const params = new URLSearchParams(location.search);
-    const TABLE_WIDTH = +params.get('table') || 0.15; // map width on the real table, in meters
+    const TABLE_WIDTH = +params.get('table') || 0.2; // map width on the real table, in meters
     const MARKER_WIDTH = +params.get('marker') || 0.21; // printed width of marker-clean.png, in meters (measure it!)
     const MAP_SIZE = 1; // relative to marker
     const BASE = 0.04; // thickness of the model
@@ -269,8 +269,7 @@
     const startButton = document.querySelector('#start');
     const marker = fetch('marker-clean.png').then(r => r.blob()).then(createImageBitmap);
 
-    let xrAnchor = null, steady = 0;
-    const first = new THREE.Vector3();
+    let xrAnchor = null, lastAnchor = 0, firstSeen = 0;
     const position = new THREE.Vector3(), yaw = new THREE.Quaternion();
     const tableScale = new THREE.Vector3().setScalar(TABLE_WIDTH);
 
@@ -285,7 +284,7 @@
         startButton.hidden = true;
         session.addEventListener('end', () => {
           xrAnchor = null;
-          steady = 0;
+          lastAnchor = firstSeen = 0;
           tabletop.visible = false;
           startButton.hidden = false;
         });
@@ -404,27 +403,27 @@
       if (frame) {
         const space = renderer.xr.getReferenceSpace();
 
-        // lock once: anchor after the marker reading holds still for 30 frames, then never move it
-        if (!xrAnchor) {
-          const found = frame.getImageTrackingResults().find(r => r.trackingState === 'tracked');
-          const seen = found && frame.getPose(found.imageSpace, space)?.transform;
-          if (seen && first.distanceTo(seen.position) < 0.01) {
-            if (++steady >= 30) {
-              steady = 0;
-              frame.createAnchor(new XRRigidTransform(), found.imageSpace)
-                .then(created => xrAnchor = created).catch(() => {});
-            }
-          } else {
-            steady = 0;
-            if (seen) first.copy(seen.position);
-          }
+        // use the marker for 2 seconds, then ignore it and stay on the anchor
+        const found = (!firstSeen || time - firstSeen < 2000) &&
+          frame.getImageTrackingResults().find(r => r.trackingState === 'tracked');
+        if (found) firstSeen ||= time;
+        if (found && time - lastAnchor > 1000) { // remember the spot for when the marker is out of view
+          lastAnchor = time;
+          frame.createAnchor(new XRRigidTransform(), found.imageSpace).then(created => {
+            xrAnchor?.delete();
+            xrAnchor = created;
+          }).catch(() => {});
         }
 
-        const pose = xrAnchor && frame.getPose(xrAnchor.anchorSpace, space);
+        // follow the marker while locking on, then the anchor, easing to hide jitter and jumps
+        const source = found?.imageSpace ?? xrAnchor?.anchorSpace;
+        const pose = source && frame.getPose(source, space);
         if (pose) {
           const { y, w } = pose.transform.orientation; // keep the model level
-          position.copy(pose.transform.position);
-          yaw.set(0, y, 0, w).normalize();
+          const turn = new THREE.Quaternion(0, y, 0, w).normalize();
+          const ease = tabletop.visible ? 0.05 : 1; // jump straight there the first time
+          position.lerp(pose.transform.position, ease);
+          yaw.slerp(turn, ease);
           tabletop.matrix.compose(position, yaw, tableScale);
           tabletop.visible = true;
         }
