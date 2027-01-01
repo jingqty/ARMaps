@@ -27,8 +27,8 @@
   <script>
     const KEY = 'Z9cCORXtsR7nmhvZkykZ';
     const params = new URLSearchParams(location.search);
-    const TABLE_WIDTH = +params.get('table') || 0.6; // map width on the real table, in meters
-    const MARKER_WIDTH = +params.get('marker') || 0.2; // printed width of marker-clean.png, in meters (measure it!)
+    const TABLE_WIDTH = +params.get('table') || 0.2; // map width on the real table, in meters
+    const MARKER_WIDTH = +params.get('marker') || 0.21; // printed width of marker-clean.png, in meters (measure it!)
     const MAP_SIZE = 1; // relative to marker
     const BASE = 0.04; // thickness of the model
     const RELIEF = 1.5; // height exaggeration
@@ -269,7 +269,8 @@
     const startButton = document.querySelector('#start');
     const marker = fetch('marker-clean.png').then(r => r.blob()).then(createImageBitmap);
 
-    let xrAnchor = null, lastAnchor = 0;
+    let xrAnchor = null, steady = 0;
+    const first = new THREE.Vector3();
     const position = new THREE.Vector3(), yaw = new THREE.Quaternion();
     const tableScale = new THREE.Vector3().setScalar(TABLE_WIDTH);
 
@@ -284,7 +285,7 @@
         startButton.hidden = true;
         session.addEventListener('end', () => {
           xrAnchor = null;
-          lastAnchor = 0;
+          steady = 0;
           tabletop.visible = false;
           startButton.hidden = false;
         });
@@ -403,17 +404,19 @@
       if (frame) {
         const space = renderer.xr.getReferenceSpace();
 
-        // anchor to the marker, and re-anchor only if it is clearly off (ignores jitter)
-        const found = frame.getImageTrackingResults().find(r => r.trackingState === 'tracked');
-        if (found && time - lastAnchor > 1000) {
-          const seen = frame.getPose(found.imageSpace, space)?.transform;
-          const turn = seen && new THREE.Quaternion(0, seen.orientation.y, 0, seen.orientation.w).normalize();
-          if (seen && (!xrAnchor || position.distanceTo(seen.position) > 0.03 || yaw.angleTo(turn) > 0.15)) {
-            lastAnchor = time;
-            frame.createAnchor(new XRRigidTransform(), found.imageSpace).then(created => {
-              xrAnchor?.delete();
-              xrAnchor = created;
-            }).catch(() => {});
+        // lock once: anchor after the marker reading holds still for 30 frames, then never move it
+        if (!xrAnchor) {
+          const found = frame.getImageTrackingResults().find(r => r.trackingState === 'tracked');
+          const seen = found && frame.getPose(found.imageSpace, space)?.transform;
+          if (seen && first.distanceTo(seen.position) < 0.01) {
+            if (++steady >= 30) {
+              steady = 0;
+              frame.createAnchor(new XRRigidTransform(), found.imageSpace)
+                .then(created => xrAnchor = created).catch(() => {});
+            }
+          } else {
+            steady = 0;
+            if (seen) first.copy(seen.position);
           }
         }
 
